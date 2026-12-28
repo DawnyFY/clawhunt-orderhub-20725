@@ -1,0 +1,1062 @@
+diff --git a/internal/common/http.go b/internal/common/http.go
+index 48a9443..2ba2265 100644
+--- a/internal/common/http.go
++++ b/internal/common/http.go
+@@ -1,8 +1,11 @@
+ package common
+ 
+ import (
++	"context"
+ 	"encoding/json"
++	"errors"
+ 	"io"
++	"net"
+ 	"net/http"
+ )
+ 
+@@ -25,3 +28,14 @@ func DecodeJSON(r *http.Request, dst any) error {
+ 	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+ 	return dec.Decode(dst)
+ }
++
++func IsTimeoutError(err error) bool {
++	if err == nil {
++		return false
++	}
++	if errors.Is(err, context.DeadlineExceeded) {
++		return true
++	}
++	var netErr net.Error
++	return errors.As(err, &netErr) && netErr.Timeout()
++}
+diff --git a/internal/gateway/client.go b/internal/gateway/client.go
+index 8b20a90..d5f6e08 100644
+--- a/internal/gateway/client.go
++++ b/internal/gateway/client.go
+@@ -13,6 +13,7 @@ type DownstreamClient struct {
+ 	orderURL     string
+ 	inventoryURL string
+ 	timeout      time.Duration
++	httpClient   *http.Client
+ }
+ 
+ func NewDownstreamClient(orderURL, inventoryURL string, timeout time.Duration) *DownstreamClient {
+@@ -20,27 +21,38 @@ func NewDownstreamClient(orderURL, inventoryURL string, timeout time.Duration) *
+ 		orderURL:     strings.TrimRight(orderURL, "/"),
+ 		inventoryURL: strings.TrimRight(inventoryURL, "/"),
+ 		timeout:      timeout,
++		httpClient: &http.Client{
++			Timeout: timeout,
++		},
+ 	}
+ }
+ 
+-func (c *DownstreamClient) Do(method, url string, body []byte) (int, []byte, error) {
++func (c *DownstreamClient) Do(ctx context.Context, method, targetURL string, headers http.Header, body []byte) (int, []byte, error) {
++	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
++	defer cancel()
++
+ 	var reader io.Reader
+ 	if len(body) > 0 {
+ 		reader = bytes.NewReader(body)
+ 	}
+-	req, err := http.NewRequestWithContext(context.Background(), method, url, reader)
++	req, err := http.NewRequestWithContext(reqCtx, method, targetURL, reader)
+ 	if err != nil {
+ 		return 0, nil, err
+ 	}
+ 	if len(body) > 0 {
+ 		req.Header.Set("Content-Type", "application/json")
+ 	}
+-	resp, err := http.DefaultClient.Do(req)
++	for k, vals := range headers {
++		for _, v := range vals {
++			req.Header.Add(k, v)
++		}
++	}
++	resp, err := c.httpClient.Do(req)
+ 	if err != nil {
+ 		return 0, nil, err
+ 	}
+ 	defer resp.Body.Close()
+-	data, err := io.ReadAll(resp.Body)
++	data, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+ 	if err != nil {
+ 		return 0, nil, err
+ 	}
+diff --git a/internal/gateway/handler.go b/internal/gateway/handler.go
+index df669d1..eb77dd5 100644
+--- a/internal/gateway/handler.go
++++ b/internal/gateway/handler.go
+@@ -1,8 +1,11 @@
+ package gateway
+ 
+ import (
++	"encoding/json"
+ 	"io"
+ 	"net/http"
++	"net/url"
++	"sync"
+ 
+ 	"github.com/clawhunt-bench/orderhub-go/internal/common"
+ )
+@@ -24,27 +27,43 @@ func NewServer(client *DownstreamClient) http.Handler {
+ 	s.mux.HandleFunc("POST /api/v1/orders", s.handleCreateOrder)
+ 	s.mux.HandleFunc("POST /api/v1/orders/{order_id}/cancel", s.handleCancelOrder)
+ 	s.mux.HandleFunc("GET /api/v1/orders/{order_id}/summary", s.handleOrderSummary)
+-	return s.mux
++	return common.EnsureRequestID(s.mux)
+ }
+ 
+-func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+-	common.WriteJSON(w, http.StatusOK, map[string]string{
+-		"status":  "ok",
+-		"service": "gateway",
+-	})
++func (s *Server) forwardHeaders(r *http.Request) http.Header {
++	h := http.Header{}
++	if reqID := common.RequestIDFromContext(r.Context()); reqID != "" {
++		h.Set(common.RequestIDHeader, reqID)
++	}
++	if idemKey := r.Header.Get("Idempotency-Key"); idemKey != "" {
++		h.Set("Idempotency-Key", idemKey)
++	}
++	return h
++}
++
++func (s *Server) writeTransportError(w http.ResponseWriter, reqID string, err error) {
++	if common.IsTimeoutError(err) {
++		common.WriteError(w, http.StatusGatewayTimeout, common.CodeUpstreamTimeout, "upstream service timed out", reqID)
++		return
++	}
++	common.WriteError(w, http.StatusBadGateway, common.CodeUpstreamUnavailable, "upstream service unavailable", reqID)
+ }
+ 
+-func (s *Server) writeUpstream(w http.ResponseWriter, status int, body []byte, err error) {
++func (s *Server) writeUpstream(w http.ResponseWriter, reqID string, status int, body []byte, err error) {
+ 	if err != nil {
+-		common.WriteJSON(w, http.StatusInternalServerError, map[string]string{
+-			"error": "upstream call failed",
+-		})
++		s.writeTransportError(w, reqID, err)
+ 		return
+ 	}
+ 	if status >= 400 {
+-		common.WriteJSON(w, status, map[string]string{
+-			"error": "request rejected",
+-		})
++		var errBody common.ErrorBody
++		if json.Unmarshal(body, &errBody) == nil && errBody.Code != "" {
++			if errBody.RequestID == "" {
++				errBody.RequestID = reqID
++			}
++			common.WriteJSON(w, status, errBody)
++			return
++		}
++		common.WriteError(w, status, common.CodeUpstreamUnavailable, "upstream request failed", reqID)
+ 		return
+ 	}
+ 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+@@ -52,43 +71,180 @@ func (s *Server) writeUpstream(w http.ResponseWriter, status int, body []byte, e
+ 	_, _ = w.Write(body)
+ }
+ 
++func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
++	hdr := s.forwardHeaders(r)
++	deps := map[string]string{
++		"order":     "down",
++		"inventory": "down",
++	}
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++
++	probe := func(name, target string) {
++		defer wg.Done()
++		status, _, err := s.client.Do(r.Context(), http.MethodGet, target+"/health", hdr, nil)
++		if err == nil && status == http.StatusOK {
++			mu.Lock()
++			deps[name] = "ok"
++			mu.Unlock()
++		}
++	}
++
++	wg.Add(2)
++	go probe("order", s.client.orderURL)
++	go probe("inventory", s.client.inventoryURL)
++	wg.Wait()
++
++	if deps["order"] == "ok" && deps["inventory"] == "ok" {
++		common.WriteJSON(w, http.StatusOK, map[string]any{
++			"status":       "ok",
++			"service":      "gateway",
++			"dependencies": deps,
++		})
++		return
++	}
++	common.WriteJSON(w, http.StatusServiceUnavailable, map[string]any{
++		"status":       "degraded",
++		"service":      "gateway",
++		"dependencies": deps,
++	})
++}
++
+ func (s *Server) handleCatalog(w http.ResponseWriter, r *http.Request) {
+-	status, body, err := s.client.Do(http.MethodGet, s.client.inventoryURL+"/v1/skus", nil)
+-	s.writeUpstream(w, status, body, err)
++	reqID := common.RequestIDFromContext(r.Context())
++	status, body, err := s.client.Do(r.Context(), http.MethodGet, s.client.inventoryURL+"/v1/skus", s.forwardHeaders(r), nil)
++	s.writeUpstream(w, reqID, status, body, err)
+ }
+ 
+ func (s *Server) handleListOrders(w http.ResponseWriter, r *http.Request) {
++	reqID := common.RequestIDFromContext(r.Context())
+ 	target := s.client.orderURL + "/v1/orders"
+ 	if r.URL.RawQuery != "" {
+ 		target += "?" + r.URL.RawQuery
+ 	}
+-	status, body, err := s.client.Do(http.MethodGet, target, nil)
+-	s.writeUpstream(w, status, body, err)
++	status, body, err := s.client.Do(r.Context(), http.MethodGet, target, s.forwardHeaders(r), nil)
++	s.writeUpstream(w, reqID, status, body, err)
+ }
+ 
+ func (s *Server) handleGetOrder(w http.ResponseWriter, r *http.Request) {
+-	orderID := r.PathValue("order_id")
+-	status, body, err := s.client.Do(http.MethodGet, s.client.orderURL+"/v1/orders/"+orderID, nil)
+-	s.writeUpstream(w, status, body, err)
++	reqID := common.RequestIDFromContext(r.Context())
++	orderID := url.PathEscape(r.PathValue("order_id"))
++	status, body, err := s.client.Do(r.Context(), http.MethodGet, s.client.orderURL+"/v1/orders/"+orderID, s.forwardHeaders(r), nil)
++	s.writeUpstream(w, reqID, status, body, err)
+ }
+ 
+ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
++	reqID := common.RequestIDFromContext(r.Context())
+ 	defer r.Body.Close()
+ 	payload, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+ 	if err != nil {
+-		common.WriteJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid body"})
++		common.WriteError(w, http.StatusBadRequest, common.CodeInvalidRequest, "invalid request body", reqID)
+ 		return
+ 	}
+-	status, body, err := s.client.Do(http.MethodPost, s.client.orderURL+"/v1/orders", payload)
+-	s.writeUpstream(w, status, body, err)
++	status, body, err := s.client.Do(r.Context(), http.MethodPost, s.client.orderURL+"/v1/orders", s.forwardHeaders(r), payload)
++	s.writeUpstream(w, reqID, status, body, err)
+ }
+ 
+ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+-	orderID := r.PathValue("order_id")
+-	status, body, err := s.client.Do(http.MethodPost, s.client.orderURL+"/v1/orders/"+orderID+"/cancel", nil)
+-	s.writeUpstream(w, status, body, err)
++	reqID := common.RequestIDFromContext(r.Context())
++	orderID := url.PathEscape(r.PathValue("order_id"))
++	status, body, err := s.client.Do(r.Context(), http.MethodPost, s.client.orderURL+"/v1/orders/"+orderID+"/cancel", s.forwardHeaders(r), nil)
++	s.writeUpstream(w, reqID, status, body, err)
++}
++
++type orderDTO struct {
++	OrderID       string `json:"order_id"`
++	CustomerID    string `json:"customer_id"`
++	Status        string `json:"status"`
++	ReservationID string `json:"reservation_id"`
++	Currency      string `json:"currency"`
++	TotalCents    int64  `json:"total_cents"`
++	Items         []struct {
++		SKUID          string `json:"sku_id"`
++		Quantity       int    `json:"quantity"`
++		UnitPriceCents int64  `json:"unit_price_cents"`
++	} `json:"items"`
++}
++
++type skuDTO struct {
++	SKUID        string `json:"sku_id"`
++	Name         string `json:"name"`
++	AvailableQty int    `json:"available_qty"`
++}
++
++type summaryItem struct {
++	SKUID               string `json:"sku_id"`
++	SKUName             string `json:"sku_name"`
++	Quantity            int    `json:"quantity"`
++	UnitPriceCents      int64  `json:"unit_price_cents"`
++	LineTotalCents      int64  `json:"line_total_cents"`
++	CurrentAvailableQty int    `json:"current_available_qty"`
+ }
+ 
+ func (s *Server) handleOrderSummary(w http.ResponseWriter, r *http.Request) {
+-	common.WriteError(w, http.StatusNotImplemented, common.CodeNotImplemented, "order summary endpoint not implemented", "")
++	reqID := common.RequestIDFromContext(r.Context())
++	hdr := s.forwardHeaders(r)
++	orderID := url.PathEscape(r.PathValue("order_id"))
++
++	status, body, err := s.client.Do(r.Context(), http.MethodGet, s.client.orderURL+"/v1/orders/"+orderID, hdr, nil)
++	if err != nil {
++		s.writeTransportError(w, reqID, err)
++		return
++	}
++	if status >= 400 {
++		s.writeUpstream(w, reqID, status, body, nil)
++		return
++	}
++
++	var ord orderDTO
++	if err := json.Unmarshal(body, &ord); err != nil {
++		common.WriteError(w, http.StatusBadGateway, common.CodeUpstreamUnavailable, "invalid order response", reqID)
++		return
++	}
++
++	skuCache := make(map[string]skuDTO, len(ord.Items))
++	for _, it := range ord.Items {
++		if _, exists := skuCache[it.SKUID]; exists {
++			continue
++		}
++		skuStatus, skuBody, skuErr := s.client.Do(r.Context(), http.MethodGet, s.client.inventoryURL+"/v1/skus/"+url.PathEscape(it.SKUID), hdr, nil)
++		if skuErr != nil {
++			s.writeTransportError(w, reqID, skuErr)
++			return
++		}
++		if skuStatus >= 400 {
++			s.writeUpstream(w, reqID, skuStatus, skuBody, nil)
++			return
++		}
++		var sku skuDTO
++		if err := json.Unmarshal(skuBody, &sku); err != nil {
++			common.WriteError(w, http.StatusBadGateway, common.CodeUpstreamUnavailable, "invalid inventory response", reqID)
++			return
++		}
++		skuCache[it.SKUID] = sku
++	}
++
++	summaryItems := make([]summaryItem, 0, len(ord.Items))
++	for _, it := range ord.Items {
++		sku := skuCache[it.SKUID]
++		summaryItems = append(summaryItems, summaryItem{
++			SKUID:               it.SKUID,
++			SKUName:             sku.Name,
++			Quantity:            it.Quantity,
++			UnitPriceCents:      it.UnitPriceCents,
++			LineTotalCents:      it.UnitPriceCents * int64(it.Quantity),
++			CurrentAvailableQty: sku.AvailableQty,
++		})
++	}
++
++	common.WriteJSON(w, http.StatusOK, map[string]any{
++		"order_id":       ord.OrderID,
++		"customer_id":    ord.CustomerID,
++		"status":         ord.Status,
++		"reservation_id": ord.ReservationID,
++		"currency":       ord.Currency,
++		"total_cents":    ord.TotalCents,
++		"items":          summaryItems,
++		"request_id":     reqID,
++	})
+ }
+diff --git a/internal/inventory/handler.go b/internal/inventory/handler.go
+index 55b6fda..68fb731 100644
+--- a/internal/inventory/handler.go
++++ b/internal/inventory/handler.go
+@@ -87,11 +87,14 @@ func (s *Server) handleRelease(w http.ResponseWriter, r *http.Request) {
+ 	resID := r.PathValue("reservation_id")
+ 	res, err := s.store.Release(resID)
+ 	if err != nil {
+-		if errors.Is(err, ErrReservationNotFound) {
++		switch {
++		case errors.Is(err, ErrReservationNotFound):
+ 			common.WriteError(w, http.StatusNotFound, common.CodeReservationNotFound, "reservation not found: "+resID, reqID)
+-			return
++		case errors.Is(err, ErrReservationNotReleasable):
++			common.WriteError(w, http.StatusConflict, common.CodeOrderNotCancellable, err.Error(), reqID)
++		default:
++			common.WriteError(w, http.StatusInternalServerError, common.CodeInternalError, err.Error(), reqID)
+ 		}
+-		common.WriteError(w, http.StatusInternalServerError, common.CodeInternalError, err.Error(), reqID)
+ 		return
+ 	}
+ 	common.WriteJSON(w, http.StatusOK, res)
+diff --git a/internal/inventory/store.go b/internal/inventory/store.go
+index 2702379..74c9642 100644
+--- a/internal/inventory/store.go
++++ b/internal/inventory/store.go
+@@ -12,10 +12,11 @@ import (
+ )
+ 
+ var (
+-	ErrSKUNotFound         = errors.New("sku not found")
+-	ErrReservationNotFound = errors.New("reservation not found")
+-	ErrInsufficientStock   = errors.New("insufficient stock")
+-	ErrInvalidRequest      = errors.New("invalid request")
++	ErrSKUNotFound              = errors.New("sku not found")
++	ErrReservationNotFound      = errors.New("reservation not found")
++	ErrInsufficientStock        = errors.New("insufficient stock")
++	ErrReservationNotReleasable = errors.New("reservation is confirmed and cannot be released")
++	ErrInvalidRequest           = errors.New("invalid request")
+ )
+ 
+ type SKU struct {
+@@ -119,38 +120,49 @@ func (s *Store) GetSKU(skuID string) (SKU, error) {
+ 	return *sku, nil
+ }
+ 
++func aggregateItems(reqItems []ReservationItemRequest) ([]ReservationItemRequest, error) {
++	merged := make(map[string]int, len(reqItems))
++	for _, it := range reqItems {
++		if it.SKUID == "" || it.Quantity <= 0 {
++			return nil, ErrInvalidRequest
++		}
++		merged[it.SKUID] += it.Quantity
++	}
++	out := make([]ReservationItemRequest, 0, len(merged))
++	for skuID, qty := range merged {
++		out = append(out, ReservationItemRequest{SKUID: skuID, Quantity: qty})
++	}
++	sort.Slice(out, func(i, j int) bool {
++		return out[i].SKUID < out[j].SKUID
++	})
++	return out, nil
++}
++
+ func (s *Store) Reserve(orderID string, reqItems []ReservationItemRequest) (Reservation, error) {
+ 	if orderID == "" || len(reqItems) == 0 {
+ 		return Reservation{}, ErrInvalidRequest
+ 	}
+-	for _, it := range reqItems {
+-		if it.SKUID == "" || it.Quantity <= 0 {
+-			return Reservation{}, ErrInvalidRequest
+-		}
++	normalized, err := aggregateItems(reqItems)
++	if err != nil {
++		return Reservation{}, err
+ 	}
+ 
+ 	s.mu.Lock()
+-	for _, it := range reqItems {
++	defer s.mu.Unlock()
++
++	for _, it := range normalized {
+ 		sku, ok := s.skus[it.SKUID]
+ 		if !ok {
+-			s.mu.Unlock()
+ 			return Reservation{}, fmt.Errorf("%w: %s", ErrSKUNotFound, it.SKUID)
+ 		}
+ 		if sku.AvailableQty < it.Quantity {
+-			s.mu.Unlock()
+ 			return Reservation{}, fmt.Errorf("%w: %s", ErrInsufficientStock, it.SKUID)
+ 		}
+ 	}
+-	s.mu.Unlock()
+-
+-	time.Sleep(15 * time.Millisecond)
+ 
+-	s.mu.Lock()
+-	defer s.mu.Unlock()
+-
+-	items := make([]ReservationItem, 0, len(reqItems))
++	items := make([]ReservationItem, 0, len(normalized))
+ 	var total int64
+-	for _, it := range reqItems {
++	for _, it := range normalized {
+ 		sku := s.skus[it.SKUID]
+ 		sku.AvailableQty -= it.Quantity
+ 		sku.ReservedQty += it.Quantity
+@@ -183,10 +195,19 @@ func (s *Store) Release(reservationID string) (Reservation, error) {
+ 	if !ok {
+ 		return Reservation{}, ErrReservationNotFound
+ 	}
++	if res.Status == "RELEASED" {
++		return cloneReservation(res), nil
++	}
++	if res.Status == "CONFIRMED" {
++		return Reservation{}, ErrReservationNotReleasable
++	}
+ 	for _, it := range res.Items {
+ 		if sku, exists := s.skus[it.SKUID]; exists {
+ 			sku.AvailableQty += it.Quantity
+ 			sku.ReservedQty -= it.Quantity
++			if sku.ReservedQty < 0 {
++				sku.ReservedQty = 0
++			}
+ 		}
+ 	}
+ 	res.Status = "RELEASED"
+diff --git a/internal/inventory/store_test.go b/internal/inventory/store_test.go
+new file mode 100644
+index 0000000..f4f5ddb
+--- /dev/null
++++ b/internal/inventory/store_test.go
+@@ -0,0 +1,79 @@
++package inventory
++
++import (
++	"errors"
++	"path/filepath"
++	"sync"
++	"testing"
++)
++
++func TestReserveAggregatesDuplicateSKUs(t *testing.T) {
++	store, err := NewStoreFromFile(filepath.Join("..", "..", "data", "inventory_seed.json"))
++	if err != nil {
++		t.Fatalf("load seed: %v", err)
++	}
++	_, err = store.Reserve("ord-dup", []ReservationItemRequest{
++		{SKUID: "SKU-MN-003", Quantity: 3},
++		{SKUID: "SKU-MN-003", Quantity: 3},
++	})
++	if !errors.Is(err, ErrInsufficientStock) {
++		t.Fatalf("expected ErrInsufficientStock, got %v", err)
++	}
++	sku, _ := store.GetSKU("SKU-MN-003")
++	if sku.AvailableQty != 5 {
++		t.Fatalf("expected unchanged stock 5, got %d", sku.AvailableQty)
++	}
++}
++
++func TestReserveConcurrencyNoOversell(t *testing.T) {
++	store, err := NewStoreFromFile(filepath.Join("..", "..", "data", "inventory_seed.json"))
++	if err != nil {
++		t.Fatalf("load seed: %v", err)
++	}
++	var wg sync.WaitGroup
++	var mu sync.Mutex
++	okCount := 0
++	for i := 0; i < 16; i++ {
++		wg.Add(1)
++		go func(idx int) {
++			defer wg.Done()
++			_, rerr := store.Reserve("ord-race-"+string(rune('a'+idx)), []ReservationItemRequest{
++				{SKUID: "SKU-MN-003", Quantity: 1},
++			})
++			if rerr == nil {
++				mu.Lock()
++				okCount++
++				mu.Unlock()
++			}
++		}(i)
++	}
++	wg.Wait()
++	if okCount != 5 {
++		t.Fatalf("expected exactly 5 successes, got %d", okCount)
++	}
++	sku, _ := store.GetSKU("SKU-MN-003")
++	if sku.AvailableQty != 0 || sku.ReservedQty != 5 {
++		t.Fatalf("unexpected stock state: available=%d reserved=%d", sku.AvailableQty, sku.ReservedQty)
++	}
++}
++
++func TestReleaseIdempotentAndRejectsConfirmed(t *testing.T) {
++	store, err := NewStoreFromFile(filepath.Join("..", "..", "data", "inventory_seed.json"))
++	if err != nil {
++		t.Fatalf("load seed: %v", err)
++	}
++	if _, err := store.Release("res-1001"); !errors.Is(err, ErrReservationNotReleasable) {
++		t.Fatalf("expected ErrReservationNotReleasable, got %v", err)
++	}
++	res, err := store.Release("res-1002")
++	if err != nil || res.Status != "RELEASED" {
++		t.Fatalf("first release failed: res=%+v err=%v", res, err)
++	}
++	if _, err := store.Release("res-1002"); err != nil {
++		t.Fatalf("second release should be idempotent, got %v", err)
++	}
++	sku, _ := store.GetSKU("SKU-KB-001")
++	if sku.AvailableQty != 21 || sku.ReservedQty != 0 {
++		t.Fatalf("double-restored stock detected: available=%d reserved=%d", sku.AvailableQty, sku.ReservedQty)
++	}
++}
+diff --git a/internal/order/client.go b/internal/order/client.go
+index 25def6c..dece891 100644
+--- a/internal/order/client.go
++++ b/internal/order/client.go
+@@ -5,31 +5,49 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"io"
+ 	"net/http"
++	"net/url"
+ 	"strings"
+ 	"time"
++
++	"github.com/clawhunt-bench/orderhub-go/internal/common"
+ )
+ 
++type UpstreamError struct {
++	Status  int
++	Code    string
++	Message string
++}
++
++func (e *UpstreamError) Error() string {
++	return e.Message
++}
++
+ type InventoryClient struct {
+-	baseURL string
+-	timeout time.Duration
++	baseURL    string
++	timeout    time.Duration
++	httpClient *http.Client
+ }
+ 
+ func NewInventoryClient(baseURL string, timeout time.Duration) *InventoryClient {
+ 	return &InventoryClient{
+ 		baseURL: strings.TrimRight(baseURL, "/"),
+ 		timeout: timeout,
++		httpClient: &http.Client{
++			Timeout: timeout,
++		},
+ 	}
+ }
+ 
+-type legacyReserveItem struct {
+-	SKU string `json:"sku"`
+-	Qty int    `json:"qty"`
++type reserveItemRequest struct {
++	SKUID    string `json:"sku_id"`
++	Quantity int    `json:"quantity"`
+ }
+ 
+-type legacyReserveRequest struct {
+-	OrderID string              `json:"order_id"`
+-	Items   []legacyReserveItem `json:"items"`
++type reserveRequest struct {
++	OrderID string               `json:"order_id"`
++	Items   []reserveItemRequest `json:"items"`
+ }
+ 
+ type ReserveResponse struct {
+@@ -37,42 +55,110 @@ type ReserveResponse struct {
+ 	OrderID       string      `json:"order_id"`
+ 	Status        string      `json:"status"`
+ 	Items         []OrderItem `json:"items"`
+-	AmountCents   int64       `json:"amount_cents"`
++	TotalCents    int64       `json:"total_cents"`
++	CreatedAt     string      `json:"created_at"`
+ }
+ 
+-func (c *InventoryClient) Reserve(orderID string, items []OrderItem) (ReserveResponse, error) {
+-	payload := legacyReserveRequest{
+-		OrderID: orderID,
+-		Items:   make([]legacyReserveItem, 0, len(items)),
+-	}
+-	for _, it := range items {
+-		payload.Items = append(payload.Items, legacyReserveItem{
+-			SKU: it.SKUID,
+-			Qty: it.Quantity,
+-		})
++func (c *InventoryClient) doJSON(ctx context.Context, method, path, requestID string, body any, dst any) error {
++	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
++	defer cancel()
++
++	var reader io.Reader
++	if body != nil {
++		raw, err := json.Marshal(body)
++		if err != nil {
++			return err
++		}
++		reader = bytes.NewReader(raw)
+ 	}
+-	body, err := json.Marshal(payload)
++	req, err := http.NewRequestWithContext(reqCtx, method, c.baseURL+path, reader)
+ 	if err != nil {
+-		return ReserveResponse{}, err
++		return err
+ 	}
+-	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, c.baseURL+"/v1/reservations", bytes.NewReader(body))
+-	if err != nil {
+-		return ReserveResponse{}, err
++	if body != nil {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	if requestID != "" {
++		req.Header.Set(common.RequestIDHeader, requestID)
+ 	}
+-	req.Header.Set("Content-Type", "application/json")
+ 
+-	resp, err := http.DefaultClient.Do(req)
++	resp, err := c.httpClient.Do(req)
+ 	if err != nil {
+-		return ReserveResponse{}, err
++		if common.IsTimeoutError(err) {
++			return &UpstreamError{
++				Status:  http.StatusGatewayTimeout,
++				Code:    common.CodeUpstreamTimeout,
++				Message: "inventory service timed out",
++			}
++		}
++		return &UpstreamError{
++			Status:  http.StatusBadGateway,
++			Code:    common.CodeUpstreamUnavailable,
++			Message: fmt.Sprintf("inventory service unavailable: %v", err),
++		}
+ 	}
+ 	defer resp.Body.Close()
+ 
++	respBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
++	if err != nil {
++		return &UpstreamError{
++			Status:  http.StatusBadGateway,
++			Code:    common.CodeUpstreamUnavailable,
++			Message: "failed to read inventory response",
++		}
++	}
++
+ 	if resp.StatusCode >= 300 {
+-		return ReserveResponse{}, fmt.Errorf("inventory returned status %d", resp.StatusCode)
++		var errBody common.ErrorBody
++		if json.Unmarshal(respBody, &errBody) == nil && errBody.Code != "" {
++			msg := errBody.Message
++			if msg == "" {
++				msg = errBody.Code
++			}
++			return &UpstreamError{
++				Status:  resp.StatusCode,
++				Code:    errBody.Code,
++				Message: msg,
++			}
++		}
++		return &UpstreamError{
++			Status:  resp.StatusCode,
++			Code:    common.CodeUpstreamUnavailable,
++			Message: fmt.Sprintf("inventory returned status %d", resp.StatusCode),
++		}
++	}
++
++	if dst != nil && len(respBody) > 0 {
++		if err := json.Unmarshal(respBody, dst); err != nil {
++			return &UpstreamError{
++				Status:  http.StatusBadGateway,
++				Code:    common.CodeUpstreamUnavailable,
++				Message: "invalid json from inventory service",
++			}
++		}
++	}
++	return nil
++}
++
++func (c *InventoryClient) Reserve(ctx context.Context, requestID, orderID string, items []OrderItem) (ReserveResponse, error) {
++	payload := reserveRequest{
++		OrderID: orderID,
++		Items:   make([]reserveItemRequest, 0, len(items)),
++	}
++	for _, it := range items {
++		payload.Items = append(payload.Items, reserveItemRequest{
++			SKUID:    it.SKUID,
++			Quantity: it.Quantity,
++		})
+ 	}
+ 	var out ReserveResponse
+-	if err := json.NewDecoder(resp.Body).Decode(&out); err != nil {
++	if err := c.doJSON(ctx, http.MethodPost, "/v1/reservations", requestID, payload, &out); err != nil {
+ 		return ReserveResponse{}, err
+ 	}
+ 	return out, nil
+ }
++
++func (c *InventoryClient) Release(ctx context.Context, requestID, reservationID string) error {
++	path := "/v1/reservations/" + url.PathEscape(reservationID) + "/release"
++	return c.doJSON(ctx, http.MethodPost, path, requestID, nil, nil)
++}
+diff --git a/internal/order/handler.go b/internal/order/handler.go
+index 56cbb81..0ed329b 100644
+--- a/internal/order/handler.go
++++ b/internal/order/handler.go
+@@ -71,14 +71,47 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
+ 		common.WriteError(w, http.StatusBadRequest, common.CodeInvalidRequest, "invalid json payload", reqID)
+ 		return
+ 	}
+-	if req.CustomerID == "" || len(req.Items) == 0 {
+-		common.WriteError(w, http.StatusBadRequest, common.CodeInvalidRequest, "customer_id and items are required", reqID)
++	if req.CustomerID == "" {
++		common.WriteError(w, http.StatusBadRequest, common.CodeInvalidRequest, "customer_id is required", reqID)
+ 		return
+ 	}
++	normalizedItems, err := NormalizeItems(req.Items)
++	if err != nil {
++		common.WriteError(w, http.StatusBadRequest, common.CodeInvalidRequest, "items must be non-empty with valid sku_id and positive quantity", reqID)
++		return
++	}
++
++	idemKey := r.Header.Get("Idempotency-Key")
++	var entry *idempotencyEntry
++	if idemKey != "" {
++		fp := RequestFingerprint(req.CustomerID, normalizedItems)
++		existing, replayed, e, err := s.store.BeginIdempotent(idemKey, fp)
++		if err != nil {
++			if errors.Is(err, ErrIdempotencyConflict) {
++				common.WriteError(w, http.StatusConflict, common.CodeIdempotencyConflict, err.Error(), reqID)
++				return
++			}
++			common.WriteError(w, http.StatusInternalServerError, common.CodeInternalError, err.Error(), reqID)
++			return
++		}
++		if replayed {
++			common.WriteJSON(w, http.StatusOK, existing)
++			return
++		}
++		entry = e
++	}
+ 
+ 	orderID := s.store.NextOrderID()
+-	res, err := s.inventory.Reserve(orderID, req.Items)
++	res, err := s.inventory.Reserve(r.Context(), reqID, orderID, normalizedItems)
+ 	if err != nil {
++		if entry != nil {
++			s.store.FinishIdempotent(idemKey, entry, Order{}, false)
++		}
++		var upErr *UpstreamError
++		if errors.As(err, &upErr) {
++			common.WriteError(w, upErr.Status, upErr.Code, upErr.Message, reqID)
++			return
++		}
+ 		common.WriteError(w, http.StatusInternalServerError, common.CodeInternalError, err.Error(), reqID)
+ 		return
+ 	}
+@@ -89,17 +122,24 @@ func (s *Server) handleCreateOrder(w http.ResponseWriter, r *http.Request) {
+ 		Status:        "CONFIRMED",
+ 		ReservationID: res.ReservationID,
+ 		Items:         res.Items,
+-		TotalCents:    res.AmountCents,
++		TotalCents:    res.TotalCents,
+ 		Currency:      "USD",
+ 		CreatedAt:     time.Now().UTC().Format(time.RFC3339),
+ 	})
++	if entry != nil {
++		s.store.FinishIdempotent(idemKey, entry, created, true)
++	}
+ 	common.WriteJSON(w, http.StatusCreated, created)
+ }
+ 
+ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+ 	reqID := common.RequestIDFromContext(r.Context())
+ 	orderID := r.PathValue("order_id")
+-	o, err := s.store.MarkCancelled(orderID)
++
++	unlock := s.store.CancelLock(orderID)
++	defer unlock()
++
++	o, err := s.store.GetOrder(orderID)
+ 	if err != nil {
+ 		if errors.Is(err, ErrOrderNotFound) {
+ 			common.WriteError(w, http.StatusNotFound, common.CodeOrderNotFound, "order not found: "+orderID, reqID)
+@@ -108,5 +148,36 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
+ 		common.WriteError(w, http.StatusInternalServerError, common.CodeInternalError, err.Error(), reqID)
+ 		return
+ 	}
+-	common.WriteJSON(w, http.StatusOK, o)
++
++	if o.Status == "CANCELLED" {
++		common.WriteJSON(w, http.StatusOK, o)
++		return
++	}
++	if o.Status == "SHIPPED" {
++		common.WriteError(w, http.StatusConflict, common.CodeOrderNotCancellable, "shipped order cannot be cancelled", reqID)
++		return
++	}
++
++	if o.ReservationID != "" {
++		if err := s.inventory.Release(r.Context(), reqID, o.ReservationID); err != nil {
++			var upErr *UpstreamError
++			if errors.As(err, &upErr) {
++				common.WriteError(w, upErr.Status, upErr.Code, upErr.Message, reqID)
++				return
++			}
++			common.WriteError(w, http.StatusBadGateway, common.CodeUpstreamUnavailable, err.Error(), reqID)
++			return
++		}
++	}
++
++	cancelled, err := s.store.MarkCancelled(orderID)
++	if err != nil {
++		if errors.Is(err, ErrOrderNotCancellable) {
++			common.WriteError(w, http.StatusConflict, common.CodeOrderNotCancellable, err.Error(), reqID)
++			return
++		}
++		common.WriteError(w, http.StatusInternalServerError, common.CodeInternalError, err.Error(), reqID)
++		return
++	}
++	common.WriteJSON(w, http.StatusOK, cancelled)
+ }
+diff --git a/internal/order/store.go b/internal/order/store.go
+index 291d0ce..cb1afbd 100644
+--- a/internal/order/store.go
++++ b/internal/order/store.go
+@@ -1,6 +1,8 @@
+ package order
+ 
+ import (
++	"crypto/sha256"
++	"encoding/hex"
+ 	"encoding/json"
+ 	"errors"
+ 	"fmt"
+@@ -11,7 +13,10 @@ import (
+ )
+ 
+ var (
+-	ErrOrderNotFound = errors.New("order not found")
++	ErrOrderNotFound       = errors.New("order not found")
++	ErrOrderNotCancellable = errors.New("order status does not allow cancellation")
++	ErrInvalidRequest      = errors.New("invalid request")
++	ErrIdempotencyConflict = errors.New("idempotency key reused with different request payload")
+ )
+ 
+ type OrderItem struct {
+@@ -35,10 +40,19 @@ type seedPayload struct {
+ 	Orders []Order `json:"orders"`
+ }
+ 
++type idempotencyEntry struct {
++	fingerprint string
++	done        chan struct{}
++	order       Order
++	ok          bool
++}
++
+ type Store struct {
+-	mu     sync.Mutex
+-	orders map[string]*Order
+-	seq    atomic.Int64
++	mu          sync.Mutex
++	orders      map[string]*Order
++	idempotency map[string]*idempotencyEntry
++	cancelLocks map[string]*sync.Mutex
++	seq         atomic.Int64
+ }
+ 
+ func NewStoreFromFile(path string) (*Store, error) {
+@@ -51,7 +65,9 @@ func NewStoreFromFile(path string) (*Store, error) {
+ 		return nil, fmt.Errorf("parse seed file %s: %w", path, err)
+ 	}
+ 	s := &Store{
+-		orders: make(map[string]*Order, len(seed.Orders)),
++		orders:      make(map[string]*Order, len(seed.Orders)),
++		idempotency: make(map[string]*idempotencyEntry),
++		cancelLocks: make(map[string]*sync.Mutex),
+ 	}
+ 	for _, o := range seed.Orders {
+ 		cp := cloneOrder(&o)
+@@ -76,6 +92,47 @@ func cloneOrder(o *Order) Order {
+ 	}
+ }
+ 
++func NormalizeItems(items []OrderItem) ([]OrderItem, error) {
++	if len(items) == 0 {
++		return nil, ErrInvalidRequest
++	}
++	merged := make(map[string]int, len(items))
++	for _, it := range items {
++		if it.SKUID == "" || it.Quantity <= 0 {
++			return nil, ErrInvalidRequest
++		}
++		merged[it.SKUID] += it.Quantity
++	}
++	out := make([]OrderItem, 0, len(merged))
++	for skuID, qty := range merged {
++		out = append(out, OrderItem{SKUID: skuID, Quantity: qty})
++	}
++	sort.Slice(out, func(i, j int) bool {
++		return out[i].SKUID < out[j].SKUID
++	})
++	return out, nil
++}
++
++func RequestFingerprint(customerID string, items []OrderItem) string {
++	type fpItem struct {
++		SKUID    string `json:"sku_id"`
++		Quantity int    `json:"quantity"`
++	}
++	payload := struct {
++		CustomerID string   `json:"customer_id"`
++		Items      []fpItem `json:"items"`
++	}{
++		CustomerID: customerID,
++		Items:      make([]fpItem, 0, len(items)),
++	}
++	for _, it := range items {
++		payload.Items = append(payload.Items, fpItem{SKUID: it.SKUID, Quantity: it.Quantity})
++	}
++	raw, _ := json.Marshal(payload)
++	sum := sha256.Sum256(raw)
++	return hex.EncodeToString(sum[:])
++}
++
+ func (s *Store) NextOrderID() string {
+ 	return fmt.Sprintf("ord-%d", s.seq.Add(1))
+ }
+@@ -117,6 +174,64 @@ func (s *Store) SaveOrder(o Order) Order {
+ 	return cloneOrder(&cp)
+ }
+ 
++func (s *Store) BeginIdempotent(key, fingerprint string) (existing Order, replayed bool, entry *idempotencyEntry, err error) {
++	for {
++		s.mu.Lock()
++		cur, exists := s.idempotency[key]
++		if !exists {
++			e := &idempotencyEntry{
++				fingerprint: fingerprint,
++				done:        make(chan struct{}),
++			}
++			s.idempotency[key] = e
++			s.mu.Unlock()
++			return Order{}, false, e, nil
++		}
++		if cur.fingerprint != fingerprint {
++			s.mu.Unlock()
++			return Order{}, false, nil, ErrIdempotencyConflict
++		}
++		done := cur.done
++		s.mu.Unlock()
++
++		<-done
++
++		s.mu.Lock()
++		if cur.ok {
++			ord := cloneOrder(&cur.order)
++			s.mu.Unlock()
++			return ord, true, nil, nil
++		}
++		s.mu.Unlock()
++	}
++}
++
++func (s *Store) FinishIdempotent(key string, entry *idempotencyEntry, ord Order, success bool) {
++	s.mu.Lock()
++	if success {
++		entry.order = cloneOrder(&ord)
++		entry.ok = true
++	} else {
++		if s.idempotency[key] == entry {
++			delete(s.idempotency, key)
++		}
++	}
++	close(entry.done)
++	s.mu.Unlock()
++}
++
++func (s *Store) CancelLock(orderID string) func() {
++	s.mu.Lock()
++	m, ok := s.cancelLocks[orderID]
++	if !ok {
++		m = &sync.Mutex{}
++		s.cancelLocks[orderID] = m
++	}
++	s.mu.Unlock()
++	m.Lock()
++	return m.Unlock
++}
++
+ func (s *Store) MarkCancelled(orderID string) (Order, error) {
+ 	s.mu.Lock()
+ 	defer s.mu.Unlock()
+@@ -124,6 +239,9 @@ func (s *Store) MarkCancelled(orderID string) (Order, error) {
+ 	if !ok {
+ 		return Order{}, ErrOrderNotFound
+ 	}
++	if o.Status == "SHIPPED" {
++		return Order{}, ErrOrderNotCancellable
++	}
+ 	o.Status = "CANCELLED"
+ 	return cloneOrder(o), nil
+ }

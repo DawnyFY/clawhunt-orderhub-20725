@@ -1,0 +1,81 @@
+{
+  "skus": [
+    {
+      "sku_id": "SKU-KB-001",
+      "name": "Mechanical Keyboard TKL",
+      "unit_price_cents": 8900,
+      "available_qty": 20,
+      "reserved_qty": 1
+    },
+    {
+      "sku_id": "SKU-MS-002",
+      "name": "Wireless Ergonomic Mouse",
+      "unit_price_cents": 4500,
+      "available_qty": 15,
+      "reserved_qty": 1
+    },
+    {
+      "sku_id": "SKU-MN-003",
+      "name": "27-inch 4K Monitor",
+      "unit_price_cents": 32900,
+      "available_qty": 5,
+      "reserved_qty": 0
+    },
+    {
+      "sku_id": "SKU-HD-004",
+      "name": "USB-C Docking Hub",
+      "unit_price_cents": 6500,
+      "available_qty": 10,
+      "reserved_qty": 0
+    }
+  ],
+  "reservations": [
+    {
+      "reservation_id": "res-1001",
+      "order_id": "ord-1001",
+      "status": "CONFIRMED",
+      "items": [
+        {
+          "sku_id": "SKU-KB-001",
+          "quantity": 1,
+          "unit_price_cents": 8900
+        }
+      ],
+      "total_cents": 8900,
+      "created_at": "2026-12-01T10:00:00Z"
+    },
+    {
+      "reservation_id": "res-1002",
+      "order_id": "ord-1002",
+      "status": "RESERVED",
+      "items": [
+        {
+          "sku_id": "SKU-KB-001",
+          "quantity": 1,
+          "unit_price_cents": 8900
+        },
+        {
+          "sku_id": "SKU-MS-002",
+          "quantity": 1,
+          "unit_price_cents": 4500
+        }
+      ],
+      "total_cents": 13400,
+      "created_at": "2026-12-02T11:30:00Z"
+    },
+    {
+      "reservation_id": "res-1003",
+      "order_id": "ord-1003",
+      "status": "RELEASED",
+      "items": [
+        {
+          "sku_id": "SKU-HD-004",
+          "quantity": 2,
+          "unit_price_cents": 6500
+        }
+      ],
+      "total_cents": 13000,
+      "created_at": "2026-12-03T09:15:00Z"
+    }
+  ]
+}

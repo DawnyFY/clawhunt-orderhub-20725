@@ -1,0 +1,54 @@
+services:
+  inventory:
+    build: .
+    command: ["/usr/local/bin/inventory"]
+    environment:
+      PORT: "18082"
+      SEED_FILE: "/app/data/inventory_seed.json"
+    ports:
+      - "18082:18082"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18082/health"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+
+  order:
+    build: .
+    command: ["/usr/local/bin/order"]
+    environment:
+      PORT: "18081"
+      SEED_FILE: "/app/data/orders_seed.json"
+      INVENTORY_BASE_URL: "http://inventory:18082"
+      UPSTREAM_TIMEOUT_MS: "1500"
+    ports:
+      - "18081:18081"
+    depends_on:
+      inventory:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18081/health"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+
+  gateway:
+    build: .
+    command: ["/usr/local/bin/gateway"]
+    environment:
+      PORT: "18080"
+      ORDER_BASE_URL: "http://order:18081"
+      INVENTORY_BASE_URL: "http://inventory:18082"
+      UPSTREAM_TIMEOUT_MS: "1500"
+    ports:
+      - "18080:18080"
+    depends_on:
+      inventory:
+        condition: service_healthy
+      order:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:18080/health"]
+      interval: 5s
+      timeout: 2s
+      retries: 5

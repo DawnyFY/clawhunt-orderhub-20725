@@ -1,0 +1,57 @@
+{
+  "orders": [
+    {
+      "order_id": "ord-1001",
+      "customer_id": "cust-alice",
+      "status": "SHIPPED",
+      "reservation_id": "res-1001",
+      "items": [
+        {
+          "sku_id": "SKU-KB-001",
+          "quantity": 1,
+          "unit_price_cents": 8900
+        }
+      ],
+      "total_cents": 8900,
+      "currency": "USD",
+      "created_at": "2026-12-01T10:00:00Z"
+    },
+    {
+      "order_id": "ord-1002",
+      "customer_id": "cust-bob",
+      "status": "CONFIRMED",
+      "reservation_id": "res-1002",
+      "items": [
+        {
+          "sku_id": "SKU-KB-001",
+          "quantity": 1,
+          "unit_price_cents": 8900
+        },
+        {
+          "sku_id": "SKU-MS-002",
+          "quantity": 1,
+          "unit_price_cents": 4500
+        }
+      ],
+      "total_cents": 13400,
+      "currency": "USD",
+      "created_at": "2026-12-02T11:30:00Z"
+    },
+    {
+      "order_id": "ord-1003",
+      "customer_id": "cust-alice",
+      "status": "CANCELLED",
+      "reservation_id": "res-1003",
+      "items": [
+        {
+          "sku_id": "SKU-HD-004",
+          "quantity": 2,
+          "unit_price_cents": 6500
+        }
+      ],
+      "total_cents": 13000,
+      "currency": "USD",
+      "created_at": "2026-12-03T09:15:00Z"
+    }
+  ]
+}

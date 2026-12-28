@@ -1,0 +1,11 @@
+# Local bid notes (not part of the benchmark deliverable repo)
+BID_PROPOSAL.md
+
+# Build / test artifacts
+*.exe
+*.log
+*.tmp
+report.json
+__pycache__/
+*.pyc
+.pytest_cache/
